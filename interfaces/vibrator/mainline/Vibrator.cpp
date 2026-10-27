@@ -7,15 +7,19 @@
 
 #include "vibrator-impl/Vibrator.h"
 
+#include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/parsedouble.h>
 #include <android-base/properties.h>
+#include <android-base/strings.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -31,9 +35,23 @@ namespace vibrator {
 static constexpr int32_t kComposeDelayMaxMs = 1000;
 static constexpr int32_t kComposeSizeMax = 256;
 
+static constexpr int32_t kPwleV2DurationMinMs = 10;
+static constexpr int32_t kPwleV2DurationMaxMs = 1000;
+static constexpr int32_t kPwleV2CompositionSizeMax = 128;
+
+static constexpr int32_t kRampStepMs = 10;
+static constexpr int32_t kHoldMarginMs = 50;
+static constexpr auto kRescanInterval = std::chrono::seconds(2);
+
 static constexpr int32_t kErrorInvalidDuration = 1;
 
 static constexpr const char* kPropertyDevice = "vendor.vibrator.device";
+static constexpr const char* kPropertyDeviceNames = "vendor.vibrator.device_names";
+static constexpr const char* kPropertyFrequencyNode = "vendor.vibrator.frequency_node";
+static constexpr const char* kPropertyBandGainNode = "vendor.vibrator.band_gain_node";
+static constexpr const char* kPropertyFrequencyMap = "vendor.vibrator.frequency_map";
+static constexpr const char* kPropertyClickFrequency = "vendor.vibrator.click_frequency_hz";
+static constexpr const char* kPropertyThudFrequency = "vendor.vibrator.thud_frequency_hz";
 static constexpr const char* kPropertyResonantFrequency = "vendor.vibrator.resonant_frequency_hz";
 static constexpr const char* kPropertyQFactor = "vendor.vibrator.q_factor";
 
@@ -45,24 +63,62 @@ static bool getFloatProperty(const std::string& key, float* out) {
     return ::android::base::ParseFloat(value, out);
 }
 
+static bool deviceSupportsRumble(int fd) {
+    uint8_t evBits[(EV_MAX + 7) / 8] = {};
+    if (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) < 0) {
+        return false;
+    }
+    if (!(evBits[EV_FF / 8] & (1 << (EV_FF % 8)))) {
+        return false;
+    }
+
+    uint8_t ffBits[(FF_MAX + 7) / 8] = {};
+    if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ffBits)), ffBits) < 0) {
+        return false;
+    }
+    return ffBits[FF_RUMBLE / 8] & (1 << (FF_RUMBLE % 8));
+}
+
+static std::string deviceName(int fd) {
+    char name[256] = {};
+    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) < 0) {
+        return "";
+    }
+    return name;
+}
+
+static bool isDeviceGone(int err) {
+    return err == ENODEV || err == ENOENT || err == EBADF;
+}
+
+static float lerp(float from, float to, float t) {
+    return from + (to - from) * t;
+}
+
 Vibrator::Vibrator() = default;
 
 Vibrator::~Vibrator() {
-    stopEffect();
+    mGeneration++;
+    stopOutput();
 }
 
 bool Vibrator::init() {
-    if (!findDevice()) {
-        LOG(WARNING) << "no FF-capable input device found, running in no-op mode";
-    } else {
-        LOG(INFO) << "using device " << mDevicePath << " (" << mDeviceName << ")";
+    loadProperties();
 
-        if (!queryCapabilities()) {
-            LOG(ERROR) << "failed to query FF capabilities";
+    std::lock_guard lock(mDeviceMutex);
+    if (::android::base::GetProperty(kPropertyDevice, "").empty()) {
+        mInputWatch.reset(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+        if (!mInputWatch.ok() ||
+            inotify_add_watch(mInputWatch.get(), "/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB) <
+                    0) {
+            PLOG(WARNING) << "failed to watch /dev/input, relying on periodic rescans";
+            mInputWatch.reset();
         }
     }
-
-    loadProperties();
+    scanDevicesLocked();
+    if (mDevices.empty()) {
+        LOG(WARNING) << "no FF-capable input device found yet, will rescan on demand";
+    }
     return true;
 }
 
@@ -87,121 +143,363 @@ void Vibrator::loadProperties() {
     mCachedRingtoneDuration = ::android::base::GetIntProperty<int32_t>(
             "vendor.vibrator.effect.ringtone.duration_ms", 500);
 
-    LOG(INFO) << "cached properties - resonant_freq=" << mCachedResonantFrequency
-              << " q_factor=" << mCachedQFactor << " click=" << mCachedClickDuration << "ms"
-              << " double_click=" << mCachedDoubleClickDuration << "ms"
-              << " tick=" << mCachedTickDuration << "ms"
-              << " thud=" << mCachedThudDuration << "ms"
-              << " pop=" << mCachedPopDuration << "ms"
-              << " heavy_click=" << mCachedHeavyClickDuration << "ms"
-              << " texture_tick=" << mCachedTextureTickDuration << "ms"
-              << " ringtone=" << mCachedRingtoneDuration << "ms";
+    for (const auto& name :
+         ::android::base::Split(::android::base::GetProperty(kPropertyDeviceNames, ""), ",")) {
+        std::string trimmed = ::android::base::Trim(name);
+        if (!trimmed.empty()) {
+            mDeviceNames.push_back(trimmed);
+        }
+    }
+
+    mFrequencyNodeName = ::android::base::GetProperty(kPropertyFrequencyNode, "");
+    mBandGainNodeName = ::android::base::GetProperty(kPropertyBandGainNode, "");
+
+    for (const auto& entry :
+         ::android::base::Split(::android::base::GetProperty(kPropertyFrequencyMap, ""), ",")) {
+        std::vector<std::string> pair = ::android::base::Split(::android::base::Trim(entry), ":");
+        FrequencyAccelerationMapEntry mapEntry;
+        if (pair.size() == 2 && ::android::base::ParseFloat(pair[0], &mapEntry.frequencyHz) &&
+            ::android::base::ParseFloat(pair[1], &mapEntry.maxOutputAccelerationGs) &&
+            mapEntry.frequencyHz > 0.0f && mapEntry.maxOutputAccelerationGs >= 0.0f) {
+            mFrequencyMap.push_back(mapEntry);
+        }
+    }
+    std::sort(mFrequencyMap.begin(), mFrequencyMap.end(),
+              [](const auto& a, const auto& b) { return a.frequencyHz < b.frequencyHz; });
+
+    if (!getFloatProperty(kPropertyClickFrequency, &mClickFrequency)) {
+        mClickFrequency = mCachedResonantFrequency;
+    }
+    if (!getFloatProperty(kPropertyThudFrequency, &mThudFrequency)) {
+        mThudFrequency = mCachedResonantFrequency;
+    }
+
+    LOG(INFO) << "properties - resonant_freq=" << mCachedResonantFrequency
+              << " q_factor=" << mCachedQFactor << " device_names=" << mDeviceNames.size()
+              << " frequency_node=" << mFrequencyNodeName
+              << " frequency_map=" << mFrequencyMap.size() << " entries";
 }
 
-bool Vibrator::findDevice() {
+bool Vibrator::hasFrequencyControl() const {
+    return !mFrequencyNodeName.empty() && mFrequencyMap.size() >= 2 &&
+           mCachedResonantFrequency > 0.0f;
+}
+
+float Vibrator::frequencyMinimum() const {
+    return mFrequencyMap.empty() ? 0.0f : mFrequencyMap.front().frequencyHz;
+}
+
+float Vibrator::frequencyMaximum() const {
+    return mFrequencyMap.empty() ? 0.0f : mFrequencyMap.back().frequencyHz;
+}
+
+void Vibrator::scanDevicesLocked() {
+    mLastScan = std::chrono::steady_clock::now();
+    mScanned = true;
+
+    std::vector<std::string> paths;
     std::string propDevice = ::android::base::GetProperty(kPropertyDevice, "");
     if (!propDevice.empty()) {
-        LOG(INFO) << "using device path from property: " << propDevice;
-        mEventFd.reset(open(propDevice.c_str(), O_RDWR | O_CLOEXEC));
-        if (!mEventFd.ok()) {
-            PLOG(ERROR) << "failed to open " << propDevice;
-            return false;
+        paths.push_back(propDevice);
+    } else {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator("/dev/input", ec)) {
+            if (entry.is_character_file(ec) &&
+                entry.path().filename().string().starts_with("event")) {
+                paths.push_back(entry.path().string());
+            }
         }
-        mDevicePath = propDevice;
-
-        char name[256] = {};
-        if (ioctl(mEventFd.get(), EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
-            mDeviceName = name;
+        if (ec) {
+            LOG(ERROR) << "error scanning /dev/input: " << ec.message();
         }
-        return true;
+        std::sort(paths.begin(), paths.end());
     }
 
-    const std::filesystem::path inputDir("/dev/input");
-    std::error_code ec;
-    std::vector<std::filesystem::path> candidates;
-
-    for (const auto& entry : std::filesystem::directory_iterator(inputDir, ec)) {
-        if (entry.is_character_file(ec) &&
-            entry.path().filename().string().find("event") != std::string::npos) {
-            candidates.push_back(entry.path());
+    std::vector<FfDevice> devices;
+    for (const auto& path : paths) {
+        auto existing = std::find_if(mDevices.begin(), mDevices.end(),
+                                     [&](const FfDevice& d) { return d.path == path; });
+        if (existing != mDevices.end() && existing->fd.ok()) {
+            devices.push_back(std::move(*existing));
+            continue;
         }
-    }
 
-    if (ec) {
-        LOG(ERROR) << "error scanning /dev/input: " << ec.message();
-        return false;
-    }
-
-    std::sort(candidates.begin(), candidates.end());
-
-    for (const auto& path : candidates) {
         ::android::base::unique_fd fd(open(path.c_str(), O_RDWR | O_CLOEXEC));
-        if (!fd.ok()) {
+        if (!fd.ok() || !deviceSupportsRumble(fd.get())) {
             continue;
         }
 
-        uint8_t evBits[(EV_MAX + 7) / 8] = {};
-        if (ioctl(fd.get(), EVIOCGBIT(0, sizeof(evBits)), evBits) < 0) {
+        std::string name = deviceName(fd.get());
+        if (!mDeviceNames.empty() &&
+            std::none_of(mDeviceNames.begin(), mDeviceNames.end(),
+                         [&](const std::string& n) { return name.find(n) != std::string::npos; })) {
             continue;
         }
 
-        if (!(evBits[EV_FF / 8] & (1 << (EV_FF % 8)))) {
-            continue;
+        FfDevice device;
+        device.fd = std::move(fd);
+        device.path = path;
+        device.name = name;
+        if (!mFrequencyNodeName.empty()) {
+            std::string node = "/sys/class/input/" +
+                               std::filesystem::path(path).filename().string() + "/device/" +
+                               mFrequencyNodeName;
+            if (access(node.c_str(), W_OK) == 0) {
+                device.frequencyNode = node;
+            }
         }
-
-        uint8_t ffBits[(FF_MAX + 7) / 8] = {};
-        if (ioctl(fd.get(), EVIOCGBIT(EV_FF, sizeof(ffBits)), ffBits) < 0) {
-            continue;
-        }
-
-        bool hasAnyEffect = false;
-        for (int i = 0; i <= FF_MAX; i++) {
-            if (ffBits[i / 8] & (1 << (i % 8))) {
-                hasAnyEffect = true;
-                break;
+        if (!mBandGainNodeName.empty()) {
+            std::string node = "/sys/class/input/" +
+                               std::filesystem::path(path).filename().string() + "/device/" +
+                               mBandGainNodeName;
+            if (access(node.c_str(), W_OK) == 0) {
+                device.bandGainNode = node;
             }
         }
 
-        if (!hasAnyEffect) {
+        LOG(INFO) << "using FF device " << device.path << " (" << device.name << ")"
+                  << (device.frequencyNode.empty() ? "" : " with frequency control");
+        devices.push_back(std::move(device));
+
+        if (mDeviceNames.empty()) {
+            break;
+        }
+    }
+
+    mDevices = std::move(devices);
+}
+
+void Vibrator::readInputWatchLocked() {
+    if (!mInputWatch.ok()) {
+        return;
+    }
+
+    alignas(inotify_event) char buf[4096];
+    ssize_t len;
+    while ((len = read(mInputWatch.get(), buf, sizeof(buf))) > 0) {
+        for (char* p = buf; p < buf + len;) {
+            auto* event = reinterpret_cast<inotify_event*>(p);
+            p += sizeof(inotify_event) + event->len;
+            if (event->len == 0 || !std::string_view(event->name).starts_with("event")) {
+                continue;
+            }
+
+            std::string path = std::string("/dev/input/") + event->name;
+            if (event->mask & IN_DELETE) {
+                std::erase_if(mDevices, [&](const FfDevice& d) { return d.path == path; });
+            }
+            mScanned = false;
+        }
+    }
+}
+
+void Vibrator::ensureDevicesLocked() {
+    readInputWatchLocked();
+    if (!mScanned || std::chrono::steady_clock::now() - mLastScan >= kRescanInterval) {
+        scanDevicesLocked();
+    }
+}
+
+bool Vibrator::applyOutputLocked(float amplitude, float frequencyHz, int32_t holdMs, Band band) {
+    ensureDevicesLocked();
+
+    uint16_t magnitude = amplitudeToMagnitude(amplitude);
+    bool removed = false;
+
+    for (auto& device : mDevices) {
+        Band deviceBand = device.bandGainNode.empty() ? Band::kBoth : band;
+
+        if (frequencyHz > 0.0f && !device.frequencyNode.empty()) {
+            std::string hz = std::to_string(std::lround(frequencyHz));
+            std::string frequency;
+            switch (deviceBand) {
+                case Band::kLow:
+                    frequency = hz + " " + std::to_string(std::lround(mClickFrequency));
+                    break;
+                case Band::kHigh:
+                    frequency = std::to_string(std::lround(mThudFrequency)) + " " + hz;
+                    break;
+                case Band::kBoth:
+                    frequency = hz;
+                    break;
+            }
+            if (frequency != device.lastFrequency) {
+                if (::android::base::WriteStringToFile(frequency, device.frequencyNode)) {
+                    device.lastFrequency = frequency;
+                } else {
+                    PLOG(ERROR) << "failed to set frequency on " << device.path;
+                }
+            }
+        }
+
+        if (!device.bandGainNode.empty() && device.lastBand != deviceBand) {
+            const char* gain = deviceBand == Band::kLow    ? "100 0"
+                               : deviceBand == Band::kHigh ? "0 100"
+                                                           : "100 100";
+            if (::android::base::WriteStringToFile(gain, device.bandGainNode)) {
+                device.lastBand = deviceBand;
+            } else {
+                PLOG(ERROR) << "failed to set band gain on " << device.path;
+            }
+        }
+
+        if (magnitude == 0) {
+            if (device.effectId >= 0) {
+                input_event stop = {
+                        .type = EV_FF, .code = static_cast<uint16_t>(device.effectId), .value = 0};
+                if (write(device.fd.get(), &stop, sizeof(stop)) < 0 && isDeviceGone(errno)) {
+                    device.fd.reset();
+                    removed = true;
+                }
+            }
             continue;
         }
 
-        mEventFd = std::move(fd);
-        mDevicePath = path.string();
+        ff_effect effect = {};
+        effect.type = FF_RUMBLE;
+        effect.id = static_cast<int16_t>(device.effectId);
+        effect.u.rumble.strong_magnitude = magnitude;
+        effect.u.rumble.weak_magnitude = magnitude;
+        effect.replay.length =
+                static_cast<uint16_t>(std::clamp(holdMs, 1, static_cast<int32_t>(UINT16_MAX)));
 
-        char name[256] = {};
-        if (ioctl(mEventFd.get(), EVIOCGNAME(sizeof(name) - 1), name) >= 0) {
-            mDeviceName = name;
+        if (ioctl(device.fd.get(), EVIOCSFF, &effect) < 0) {
+            if (isDeviceGone(errno)) {
+                device.fd.reset();
+                removed = true;
+            } else {
+                PLOG(ERROR) << "failed to upload FF effect to " << device.path;
+            }
+            continue;
+        }
+        device.effectId = effect.id;
+
+        input_event play = {
+                .type = EV_FF, .code = static_cast<uint16_t>(device.effectId), .value = 1};
+        if (write(device.fd.get(), &play, sizeof(play)) < 0) {
+            if (isDeviceGone(errno)) {
+                device.fd.reset();
+                removed = true;
+            } else {
+                PLOG(ERROR) << "failed to play FF effect on " << device.path;
+            }
+        }
+    }
+
+    if (removed) {
+        std::erase_if(mDevices, [](const FfDevice& d) { return !d.fd.ok(); });
+        mScanned = false;
+    }
+
+    return !mDevices.empty();
+}
+
+void Vibrator::stopOutputLocked() {
+    for (auto& device : mDevices) {
+        if (device.effectId < 0) {
+            continue;
+        }
+        input_event stop = {
+                .type = EV_FF, .code = static_cast<uint16_t>(device.effectId), .value = 0};
+        if (write(device.fd.get(), &stop, sizeof(stop)) < 0 && !isDeviceGone(errno)) {
+            PLOG(ERROR) << "failed to stop FF effect on " << device.path;
+        }
+        if (ioctl(device.fd.get(), EVIOCRMFF, device.effectId) < 0 && !isDeviceGone(errno)) {
+            PLOG(ERROR) << "failed to erase FF effect on " << device.path;
+        }
+        device.effectId = -1;
+    }
+}
+
+void Vibrator::applyOutput(float amplitude, float frequencyHz, int32_t holdMs, Band band) {
+    std::lock_guard lock(mDeviceMutex);
+    applyOutputLocked(amplitude, frequencyHz, holdMs, band);
+}
+
+void Vibrator::stopOutput() {
+    std::lock_guard lock(mDeviceMutex);
+    stopOutputLocked();
+}
+
+uint64_t Vibrator::beginVibration(const std::shared_ptr<IVibratorCallback>& callback, bool onMode) {
+    std::shared_ptr<IVibratorCallback> previous;
+    uint64_t generation;
+    {
+        std::lock_guard lock(mMutex);
+        generation = ++mGeneration;
+        previous = std::move(mVibrationCallback);
+        mVibrationCallback = callback;
+        mIsVibrating = true;
+        mOnActive = onMode;
+    }
+
+    if (previous && previous != callback) {
+        std::thread([previous] {
+            if (!previous->onComplete().isOk()) {
+                LOG(ERROR) << "failed to call onComplete";
+            }
+        }).detach();
+    }
+    return generation;
+}
+
+void Vibrator::finishVibration(uint64_t generation) {
+    std::shared_ptr<IVibratorCallback> vibrationCallback, globalCallback;
+    {
+        std::lock_guard lock(mMutex);
+        if (mGeneration != generation) {
+            return;
+        }
+        stopOutput();
+        vibrationCallback = std::move(mVibrationCallback);
+        globalCallback = std::move(mGlobalVibrationCallback);
+        mVibrationCallback = nullptr;
+        mGlobalVibrationCallback = nullptr;
+        mIsVibrating = false;
+        mOnActive = false;
+    }
+
+    if (vibrationCallback && !vibrationCallback->onComplete().isOk()) {
+        LOG(ERROR) << "failed to call onComplete";
+    }
+    if (globalCallback && !globalCallback->onComplete().isOk()) {
+        LOG(ERROR) << "failed to call onComplete";
+    }
+}
+
+void Vibrator::runSegments(uint64_t generation, std::vector<Segment> segments) {
+    std::thread([this, generation, segments = std::move(segments),
+                 sharedThis = this->ref<Vibrator>()] {
+        int32_t remainingMs = 0;
+        for (const auto& s : segments) {
+            remainingMs += s.durationMs;
         }
 
-        memcpy(mFfBits, ffBits, std::min(sizeof(mFfBits), sizeof(ffBits)));
-        LOG(INFO) << "found FF device " << mDevicePath << " (" << mDeviceName << ")";
-        return true;
-    }
+        for (const auto& s : segments) {
+            bool ramp =
+                    s.startAmplitude != s.endAmplitude || s.startFrequencyHz != s.endFrequencyHz;
+            int32_t elapsedMs = 0;
+            do {
+                if (mGeneration != generation) {
+                    return;
+                }
+                float t = s.durationMs > 0 ? static_cast<float>(elapsedMs) / s.durationMs : 1.0f;
+                applyOutput(lerp(s.startAmplitude, s.endAmplitude, t),
+                            lerp(s.startFrequencyHz, s.endFrequencyHz, t),
+                            remainingMs - elapsedMs + kHoldMarginMs, s.band);
 
-    return false;
-}
+                int32_t stepMs = ramp ? std::min(kRampStepMs, s.durationMs - elapsedMs)
+                                      : s.durationMs - elapsedMs;
+                if (stepMs > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(stepMs));
+                }
+                elapsedMs += std::max(stepMs, 1);
+            } while (elapsedMs < s.durationMs);
+            remainingMs -= s.durationMs;
+        }
 
-bool Vibrator::queryCapabilities() {
-    uint8_t ffBits[(FF_MAX + 7) / 8] = {};
-    if (ioctl(mEventFd.get(), EVIOCGBIT(EV_FF, sizeof(ffBits)), ffBits) < 0) {
-        PLOG(ERROR) << "failed to query FF effects";
-        return false;
-    }
-    memcpy(mFfBits, ffBits, std::min(sizeof(mFfBits), sizeof(ffBits)));
-
-    LOG(INFO) << "FF_RUMBLE " << (hasFfEffect(FF_RUMBLE) ? "supported" : "not supported");
-    LOG(INFO) << "FF_CONSTANT " << (hasFfEffect(FF_CONSTANT) ? "supported" : "not supported");
-    LOG(INFO) << "FF_PERIODIC " << (hasFfEffect(FF_PERIODIC) ? "supported" : "not supported");
-
-    return true;
-}
-
-bool Vibrator::hasFfEffect(int type) const {
-    if (type < 0 || type > FF_MAX) {
-        return false;
-    }
-    return mFfBits[type / 8] & (1 << (type % 8));
+        finishVibration(generation);
+    }).detach();
 }
 
 uint16_t Vibrator::amplitudeToMagnitude(float amplitude) const {
@@ -269,9 +567,9 @@ int32_t Vibrator::getPrimitiveDurationMs(CompositePrimitive primitive) const {
         case CompositePrimitive::NOOP:
             return 0;
         case CompositePrimitive::CLICK:
-            return 30;
+            return mCachedClickDuration;
         case CompositePrimitive::THUD:
-            return 50;
+            return mCachedThudDuration;
         case CompositePrimitive::SPIN:
             return 80;
         case CompositePrimitive::QUICK_RISE:
@@ -281,141 +579,64 @@ int32_t Vibrator::getPrimitiveDurationMs(CompositePrimitive primitive) const {
         case CompositePrimitive::QUICK_FALL:
             return 60;
         case CompositePrimitive::LIGHT_TICK:
-            return 15;
+            return mCachedTickDuration;
         case CompositePrimitive::LOW_TICK:
-            return 20;
+            return mCachedTickDuration;
         default:
             return 0;
     }
 }
 
-bool Vibrator::uploadEffect(int32_t durationMs, float amplitude) {
-    if (!mEventFd.ok()) {
-        return false;
+std::vector<Vibrator::Segment> Vibrator::effectSegments(Effect effect, float a) const {
+    int32_t d = getEffectDurationMs(effect);
+    float click = mClickFrequency;
+    float thud = mThudFrequency;
+
+    switch (effect) {
+        case Effect::CLICK:
+        case Effect::TICK:
+        case Effect::POP:
+            return {{a, a, click, click, d, Band::kHigh}};
+        case Effect::DOUBLE_CLICK:
+            return {{a, a, click, click, d / 3, Band::kHigh},
+                    {0, 0, click, click, d / 3, Band::kHigh},
+                    {a, a, click, click, d / 3, Band::kHigh}};
+        case Effect::THUD:
+            return {{a, a * 0.3f, thud, thud, d, Band::kLow}};
+        case Effect::HEAVY_CLICK:
+            return {{a, a, thud, thud, d, Band::kLow}};
+        case Effect::TEXTURE_TICK:
+            return {{a * 0.5f, a * 0.5f, click, click, d, Band::kHigh}};
+        default:
+            return {{a, a, click, click, d}};
     }
-
-    stopEffect();
-
-    uint16_t magnitude = amplitudeToMagnitude(amplitude);
-
-    struct ff_effect effect = {};
-    effect.type = FF_RUMBLE;
-    effect.id = -1;
-    effect.u.rumble.strong_magnitude = magnitude;
-    effect.u.rumble.weak_magnitude = magnitude;
-    effect.replay.length =
-            static_cast<uint16_t>(std::min(durationMs, static_cast<int32_t>(UINT16_MAX)));
-    effect.replay.delay = 0;
-
-    if (ioctl(mEventFd.get(), EVIOCSFF, &effect) < 0) {
-        PLOG(ERROR) << "failed to upload FF effect";
-        return false;
-    }
-
-    mLastEffectId = effect.id;
-    LOG(VERBOSE) << "uploaded effect id=" << effect.id << " duration=" << durationMs
-                 << "ms amplitude=" << amplitude << " magnitude=" << magnitude;
-    return true;
 }
 
-bool Vibrator::playEffect(int effectId) {
-    if (!mEventFd.ok()) {
-        return false;
+std::vector<Vibrator::Segment> Vibrator::primitiveSegments(CompositePrimitive primitive,
+                                                           float a) const {
+    int32_t d = getPrimitiveDurationMs(primitive);
+    float click = mClickFrequency;
+    float thud = mThudFrequency;
+
+    switch (primitive) {
+        case CompositePrimitive::CLICK:
+            return {{a, a, click, click, d, Band::kHigh}};
+        case CompositePrimitive::LIGHT_TICK:
+            return {{a * 0.6f, a * 0.6f, click, click, d, Band::kHigh}};
+        case CompositePrimitive::LOW_TICK:
+            return {{a, a, thud, thud, d, Band::kLow}};
+        case CompositePrimitive::THUD:
+            return {{a, a * 0.3f, thud, thud, d, Band::kLow}};
+        case CompositePrimitive::SPIN:
+            return {{0, a, thud, click, d / 2}, {a, 0, click, thud, d - d / 2}};
+        case CompositePrimitive::QUICK_RISE:
+        case CompositePrimitive::SLOW_RISE:
+            return {{0, a, click, click, d}};
+        case CompositePrimitive::QUICK_FALL:
+            return {{a, 0, click, click, d}};
+        default:
+            return {};
     }
-
-    struct input_event play = {};
-    play.type = EV_FF;
-    play.code = static_cast<uint16_t>(effectId);
-    play.value = 1;
-
-    if (write(mEventFd.get(), &play, sizeof(play)) == -1) {
-        PLOG(ERROR) << "failed to play effect " << effectId;
-        return false;
-    }
-
-    LOG(VERBOSE) << "playing effect " << effectId;
-    return true;
-}
-
-bool Vibrator::stopEffect() {
-    if (!mEventFd.ok()) {
-        return false;
-    }
-
-    if (mLastEffectId >= 0) {
-        struct input_event stop = {};
-        stop.type = EV_FF;
-        stop.code = static_cast<uint16_t>(mLastEffectId);
-        stop.value = 0;
-
-        if (write(mEventFd.get(), &stop, sizeof(stop)) == -1) {
-            PLOG(ERROR) << "failed to stop effect " << mLastEffectId;
-        }
-
-        eraseEffect(mLastEffectId);
-        mLastEffectId = -1;
-    }
-
-    return true;
-}
-
-bool Vibrator::eraseEffect(int effectId) {
-    if (!mEventFd.ok()) {
-        return false;
-    }
-
-    if (ioctl(mEventFd.get(), EVIOCRMFF, effectId) < 0) {
-        PLOG(ERROR) << "failed to erase effect " << effectId;
-        return false;
-    }
-
-    LOG(VERBOSE) << "erased effect " << effectId;
-    return true;
-}
-
-void Vibrator::dispatchVibrate(int32_t timeoutMs,
-                               const std::shared_ptr<IVibratorCallback>& callback) {
-    {
-        std::lock_guard lock(mMutex);
-        if (mIsVibrating) {
-            return;
-        }
-        mVibrationCallback = std::shared_ptr<IVibratorCallback>(callback);
-        mIsVibrating = true;
-    }
-
-    std::thread([timeoutMs, callback, sharedThis = this->ref<Vibrator>()] {
-        LOG(VERBOSE) << "dispatch thread waiting " << timeoutMs << "ms";
-        usleep(timeoutMs * 1000);
-
-        if (sharedThis) {
-            std::shared_ptr<IVibratorCallback> vibrationCallback, globalCallback;
-            {
-                std::lock_guard lock(sharedThis->mMutex);
-                globalCallback = std::move(sharedThis->mGlobalVibrationCallback);
-                sharedThis->mIsVibrating = false;
-                sharedThis->mGlobalVibrationCallback = nullptr;
-                if (sharedThis->mVibrationCallback == callback) {
-                    vibrationCallback = std::move(sharedThis->mVibrationCallback);
-                    sharedThis->mVibrationCallback = nullptr;
-                } else {
-                    vibrationCallback = nullptr;
-                }
-            }
-            if (vibrationCallback) {
-                LOG(VERBOSE) << "notifying callback onComplete";
-                if (!vibrationCallback->onComplete().isOk()) {
-                    LOG(ERROR) << "failed to call onComplete";
-                }
-            }
-            if (globalCallback) {
-                LOG(VERBOSE) << "notifying global callback onComplete";
-                if (!globalCallback->onComplete().isOk()) {
-                    LOG(ERROR) << "failed to call onComplete";
-                }
-            }
-        }
-    }).detach();
 }
 
 void Vibrator::setGlobalVibrationCallback(const std::shared_ptr<IVibratorCallback>& callback) {
@@ -461,6 +682,10 @@ ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
 
         if (version >= 3) {
             mCapabilities |= IVibrator::CAP_PERFORM_VENDOR_EFFECTS;
+            if (hasFrequencyControl()) {
+                mCapabilities |=
+                        IVibrator::CAP_FREQUENCY_CONTROL | IVibrator::CAP_COMPOSE_PWLE_EFFECTS_V2;
+            }
         }
     }
 
@@ -473,28 +698,24 @@ ndk::ScopedAStatus Vibrator::off() {
     std::shared_ptr<IVibratorCallback> callback, globalCallback;
     {
         std::lock_guard lock(mMutex);
+        mGeneration++;
         callback = std::move(mVibrationCallback);
         globalCallback = std::move(mGlobalVibrationCallback);
         mIsVibrating = false;
+        mOnActive = false;
         mVibrationCallback = nullptr;
         mGlobalVibrationCallback = nullptr;
     }
 
-    stopEffect();
+    stopOutput();
 
     if (callback || globalCallback) {
         std::thread([callback, globalCallback] {
-            if (callback) {
-                LOG(VERBOSE) << "notifying callback onComplete (off)";
-                if (!callback->onComplete().isOk()) {
-                    LOG(ERROR) << "failed to call onComplete";
-                }
+            if (callback && !callback->onComplete().isOk()) {
+                LOG(ERROR) << "failed to call onComplete";
             }
-            if (globalCallback) {
-                LOG(VERBOSE) << "notifying global callback onComplete (off)";
-                if (!globalCallback->onComplete().isOk()) {
-                    LOG(ERROR) << "failed to call onComplete";
-                }
+            if (globalCallback && !globalCallback->onComplete().isOk()) {
+                LOG(ERROR) << "failed to call onComplete";
             }
         }).detach();
     }
@@ -504,14 +725,18 @@ ndk::ScopedAStatus Vibrator::off() {
 ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs,
                                 const std::shared_ptr<IVibratorCallback>& callback) {
     LOG(VERBOSE) << "on for " << timeoutMs << "ms";
-
-    if (!uploadEffect(timeoutMs, mCurrentAmplitude)) {
-        LOG(VERBOSE) << "failed to upload on effect (no device?)";
-    } else {
-        playEffect(mLastEffectId);
+    if (timeoutMs <= 0) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
 
-    dispatchVibrate(timeoutMs, callback);
+    mOnDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    uint64_t generation = beginVibration(callback, true);
+    applyOutput(mCurrentAmplitude, mCachedResonantFrequency, timeoutMs, Band::kBoth);
+
+    std::thread([this, generation, timeoutMs, sharedThis = this->ref<Vibrator>()] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs));
+        finishVibration(generation);
+    }).detach();
     return ndk::ScopedAStatus::ok();
 }
 
@@ -530,68 +755,10 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength strength,
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
     }
 
-    int32_t durationMs = getEffectDurationMs(effect);
-    float amplitude = getAmplitudeForStrength(strength);
+    uint64_t generation = beginVibration(callback, false);
+    runSegments(generation, effectSegments(effect, getAmplitudeForStrength(strength)));
 
-    {
-        std::lock_guard lock(mMutex);
-        if (mIsVibrating) {
-            *_aidl_return = 0;
-            return ndk::ScopedAStatus::ok();
-        }
-        mVibrationCallback = std::shared_ptr<IVibratorCallback>(callback);
-        mIsVibrating = true;
-    }
-
-    std::thread([=, sharedThis = this->ref<Vibrator>()] {
-        if (effect == Effect::DOUBLE_CLICK) {
-            int32_t singleDuration = durationMs / 3;
-            int32_t gapDuration = durationMs / 3;
-
-            uploadEffect(singleDuration, amplitude);
-            playEffect(mLastEffectId);
-            usleep(singleDuration * 1000);
-            stopEffect();
-            usleep(gapDuration * 1000);
-            uploadEffect(singleDuration, amplitude);
-            playEffect(mLastEffectId);
-            usleep(singleDuration * 1000);
-            stopEffect();
-        } else {
-            uploadEffect(durationMs, amplitude);
-            playEffect(mLastEffectId);
-            usleep(durationMs * 1000);
-            stopEffect();
-        }
-
-        if (sharedThis) {
-            std::shared_ptr<IVibratorCallback> vibrationCallback, globalCallback;
-            {
-                std::lock_guard lock(sharedThis->mMutex);
-                globalCallback = std::move(sharedThis->mGlobalVibrationCallback);
-                sharedThis->mIsVibrating = false;
-                sharedThis->mGlobalVibrationCallback = nullptr;
-                if (sharedThis->mVibrationCallback == callback) {
-                    vibrationCallback = std::move(sharedThis->mVibrationCallback);
-                    sharedThis->mVibrationCallback = nullptr;
-                }
-            }
-            if (vibrationCallback) {
-                LOG(VERBOSE) << "perform callback onComplete";
-                if (!vibrationCallback->onComplete().isOk()) {
-                    LOG(ERROR) << "failed to call onComplete";
-                }
-            }
-            if (globalCallback) {
-                LOG(VERBOSE) << "perform global callback onComplete";
-                if (!globalCallback->onComplete().isOk()) {
-                    LOG(ERROR) << "failed to call onComplete";
-                }
-            }
-        }
-    }).detach();
-
-    *_aidl_return = durationMs;
+    *_aidl_return = getEffectDurationMs(effect);
     return ndk::ScopedAStatus::ok();
 }
 
@@ -633,13 +800,11 @@ ndk::ScopedAStatus Vibrator::performVendorEffect(
     if (vendorScale > 0) {
         amplitude *= vendorScale;
     }
-    if (amplitude > 1.0f) {
-        amplitude = 1.0f;
-    }
+    amplitude = std::min(amplitude, 1.0f);
 
-    uploadEffect(durationMs, amplitude);
-    playEffect(mLastEffectId);
-    dispatchVibrate(durationMs, callback);
+    uint64_t generation = beginVibration(callback, false);
+    runSegments(generation, {{amplitude, amplitude, mCachedResonantFrequency,
+                              mCachedResonantFrequency, durationMs}});
     return ndk::ScopedAStatus::ok();
 }
 
@@ -672,6 +837,14 @@ ndk::ScopedAStatus Vibrator::setAmplitude(float amplitude) {
     }
 
     mCurrentAmplitude = amplitude;
+    if (mOnActive) {
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                mOnDeadline.load() - std::chrono::steady_clock::now());
+        if (remaining.count() > 0) {
+            applyOutput(amplitude, mCachedResonantFrequency,
+                        static_cast<int32_t>(remaining.count()), Band::kBoth);
+        }
+    }
     return ndk::ScopedAStatus::ok();
 }
 
@@ -687,7 +860,7 @@ ndk::ScopedAStatus Vibrator::setExternalControl(bool enabled) {
     }
 
     if (!enabled) {
-        stopEffect();
+        stopOutput();
     }
     mExternalControlEnabled = enabled;
     return ndk::ScopedAStatus::ok();
@@ -734,8 +907,9 @@ ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composi
     std::vector<CompositePrimitive> supported;
     getSupportedPrimitives(&supported);
 
+    std::vector<Segment> segments;
     for (const auto& e : composite) {
-        if (e.delayMs > kComposeDelayMaxMs) {
+        if (e.delayMs < 0 || e.delayMs > kComposeDelayMaxMs) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         }
         if (e.scale < 0.0f || e.scale > 1.0f) {
@@ -744,40 +918,17 @@ ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composi
         if (std::find(supported.begin(), supported.end(), e.primitive) == supported.end()) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
         }
+
+        if (e.delayMs > 0) {
+            segments.push_back({0, 0, mClickFrequency, mClickFrequency, e.delayMs});
+        }
+        for (const auto& s : primitiveSegments(e.primitive, e.scale)) {
+            segments.push_back(s);
+        }
     }
 
-    std::thread([=, sharedThis = this->ref<Vibrator>()] {
-        LOG(VERBOSE) << "starting compose on thread";
-
-        for (const auto& e : composite) {
-            if (e.delayMs > 0) {
-                usleep(e.delayMs * 1000);
-            }
-
-            if (e.primitive == CompositePrimitive::NOOP) {
-                continue;
-            }
-
-            int32_t durationMs = getPrimitiveDurationMs(e.primitive);
-            float amplitude = e.scale > 0.0f ? e.scale * mCurrentAmplitude : 0.0f;
-
-            LOG(VERBOSE) << "compose primitive=" << static_cast<int>(e.primitive)
-                         << " duration=" << durationMs << "ms scale=" << e.scale;
-
-            uploadEffect(durationMs, amplitude);
-            playEffect(mLastEffectId);
-            usleep(durationMs * 1000);
-            stopEffect();
-        }
-
-        if (callback) {
-            LOG(VERBOSE) << "notifying compose onComplete";
-            if (!callback->onComplete().isOk()) {
-                LOG(ERROR) << "failed to call onComplete";
-            }
-        }
-    }).detach();
-
+    uint64_t generation = beginVibration(callback, false);
+    runSegments(generation, std::move(segments));
     return ndk::ScopedAStatus::ok();
 }
 
@@ -860,24 +1011,69 @@ ndk::ScopedAStatus Vibrator::composePwle(const std::vector<PrimitivePwle>& compo
 
 ndk::ScopedAStatus Vibrator::getFrequencyToOutputAccelerationMap(
         std::vector<FrequencyAccelerationMapEntry>* _aidl_return) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    if (!hasFrequencyControl()) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
+    *_aidl_return = mFrequencyMap;
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::getPwleV2PrimitiveDurationMaxMillis(int32_t* maxDurationMs) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    if (!hasFrequencyControl()) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
+    *maxDurationMs = kPwleV2DurationMaxMs;
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::getPwleV2PrimitiveDurationMinMillis(int32_t* minDurationMs) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    if (!hasFrequencyControl()) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
+    *minDurationMs = kPwleV2DurationMinMs;
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::getPwleV2CompositionSizeMax(int32_t* maxSize) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    if (!hasFrequencyControl()) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
+    *maxSize = kPwleV2CompositionSizeMax;
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::composePwleV2(const CompositePwleV2& composite,
                                            const std::shared_ptr<IVibratorCallback>& callback) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    if (!hasFrequencyControl()) {
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
+
+    const auto& points = composite.pwlePrimitives;
+    if (points.empty() || points.size() > static_cast<size_t>(kPwleV2CompositionSizeMax)) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+
+    float minHz = frequencyMinimum();
+    float maxHz = frequencyMaximum();
+    std::vector<Segment> segments;
+    float amplitude = 0.0f;
+    float frequency = points.front().frequencyHz;
+
+    for (const auto& p : points) {
+        if (p.amplitude < 0.0f || p.amplitude > 1.0f || p.frequencyHz < minHz ||
+            p.frequencyHz > maxHz || p.timeMillis < 0 || p.timeMillis > kPwleV2DurationMaxMs) {
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        if (p.timeMillis > 0) {
+            segments.push_back({amplitude, p.amplitude, frequency, p.frequencyHz, p.timeMillis});
+        }
+        amplitude = p.amplitude;
+        frequency = p.frequencyHz;
+    }
+
+    uint64_t generation = beginVibration(callback, false);
+    runSegments(generation, std::move(segments));
+    return ndk::ScopedAStatus::ok();
 }
 
 }  // namespace vibrator

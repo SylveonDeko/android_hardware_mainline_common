@@ -11,6 +11,7 @@
 #include <linux/input.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -73,20 +74,52 @@ class Vibrator : public BnVibrator {
     void setGlobalVibrationCallback(const std::shared_ptr<IVibratorCallback>& callback);
 
   private:
+    enum class Band { kBoth, kLow, kHigh };
+
+    struct FfDevice {
+        ::android::base::unique_fd fd;
+        std::string path;
+        std::string name;
+        std::string frequencyNode;
+        int effectId = -1;
+        std::string bandGainNode;
+        std::string lastFrequency;
+        std::optional<Band> lastBand;
+    };
+
+    struct Segment {
+        float startAmplitude;
+        float endAmplitude;
+        float startFrequencyHz;
+        float endFrequencyHz;
+        int32_t durationMs;
+        Band band = Band::kBoth;
+    };
+
     mutable std::mutex mMutex;
     bool mIsVibrating GUARDED_BY(mMutex) = false;
     int32_t mCapabilities GUARDED_BY(mMutex) = 0;
     std::shared_ptr<IVibratorCallback> mVibrationCallback GUARDED_BY(mMutex) = nullptr;
     std::shared_ptr<IVibratorCallback> mGlobalVibrationCallback GUARDED_BY(mMutex) = nullptr;
 
-    ::android::base::unique_fd mEventFd;
-    std::string mDevicePath;
-    std::string mDeviceName;
-    int mLastEffectId = -1;
-    float mCurrentAmplitude = 1.0f;
+    std::mutex mDeviceMutex;
+    std::vector<FfDevice> mDevices GUARDED_BY(mDeviceMutex);
+    std::chrono::steady_clock::time_point mLastScan GUARDED_BY(mDeviceMutex);
+    bool mScanned GUARDED_BY(mDeviceMutex) = false;
+
+    std::atomic<uint64_t> mGeneration{0};
+    std::atomic<bool> mOnActive{false};
+    std::atomic<std::chrono::steady_clock::time_point> mOnDeadline;
+    std::atomic<float> mCurrentAmplitude{1.0f};
     std::atomic<bool> mExternalControlEnabled{false};
 
-    uint8_t mFfBits[(FF_MAX + 7) / 8] = {};
+    std::vector<std::string> mDeviceNames;
+    std::string mFrequencyNodeName;
+    std::string mBandGainNodeName;
+    ::android::base::unique_fd mInputWatch GUARDED_BY(mDeviceMutex);
+    std::vector<FrequencyAccelerationMapEntry> mFrequencyMap;
+    float mClickFrequency = 0.0f;
+    float mThudFrequency = 0.0f;
 
     float mCachedResonantFrequency = 0.0f;
     float mCachedQFactor = 0.0f;
@@ -99,21 +132,30 @@ class Vibrator : public BnVibrator {
     int32_t mCachedTextureTickDuration = 0;
     int32_t mCachedRingtoneDuration = 0;
 
-    bool findDevice();
-    bool queryCapabilities();
     void loadProperties();
-    bool uploadEffect(int32_t durationMs, float amplitude);
-    bool playEffect(int effectId);
-    bool stopEffect();
-    bool eraseEffect(int effectId);
+    bool hasFrequencyControl() const;
 
-    void dispatchVibrate(int32_t timeoutMs, const std::shared_ptr<IVibratorCallback>& callback);
+    void ensureDevicesLocked() REQUIRES(mDeviceMutex);
+    void scanDevicesLocked() REQUIRES(mDeviceMutex);
+    void readInputWatchLocked() REQUIRES(mDeviceMutex);
+    bool applyOutputLocked(float amplitude, float frequencyHz, int32_t holdMs, Band band)
+            REQUIRES(mDeviceMutex);
+    void stopOutputLocked() REQUIRES(mDeviceMutex);
+    void applyOutput(float amplitude, float frequencyHz, int32_t holdMs, Band band);
+    void stopOutput();
 
+    uint64_t beginVibration(const std::shared_ptr<IVibratorCallback>& callback, bool onMode);
+    void finishVibration(uint64_t generation);
+    void runSegments(uint64_t generation, std::vector<Segment> segments);
+
+    std::vector<Segment> effectSegments(Effect effect, float amplitude) const;
+    std::vector<Segment> primitiveSegments(CompositePrimitive primitive, float amplitude) const;
     int32_t getEffectDurationMs(Effect effect) const;
     int32_t getPrimitiveDurationMs(CompositePrimitive primitive) const;
     float getAmplitudeForStrength(EffectStrength strength) const;
     uint16_t amplitudeToMagnitude(float amplitude) const;
-    bool hasFfEffect(int type) const;
+    float frequencyMinimum() const;
+    float frequencyMaximum() const;
 };
 
 }  // namespace vibrator
