@@ -1,0 +1,16 @@
+//
+// SPDX-FileCopyrightText: 2026 SylveonDeko
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_binary {
+    name: "android.hardware.health-service.mainline",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["android.hardware.health-service.mainline.rc"],
+    vintf_fragments: ["android.hardware.health-service.mainline.xml"],
+    defaults: ["libhealth_aidl_impl_user"],
+    static_libs: ["libhealth_aidl_impl"],
+    srcs: ["main.cpp"],
+    overrides: ["charger"],
+}
