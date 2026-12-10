@@ -14,3 +14,6 @@ service vendor.audio-hal-aidl /apex/com.android.hardware.audio/bin/hw/android.ha
     ioprio rt 4
     task_profiles ProcessCapacityHigh HighPerformance
     onrestart restart audioserver
+
+on property:init.svc.audioserver=restarting
+    restart vendor.audio-hal-aidl

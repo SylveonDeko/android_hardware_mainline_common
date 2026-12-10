@@ -10,3 +10,6 @@ service vendor.audio-effect-hal-aidl /apex/com.android.hardware.audio/bin/hw/and
     ioprio rt 4
     task_profiles ProcessCapacityHigh HighPerformance
     onrestart restart audioserver
+
+on property:init.svc.audioserver=restarting
+    restart vendor.audio-effect-hal-aidl
